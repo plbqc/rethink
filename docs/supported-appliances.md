@@ -71,6 +71,7 @@ the second one is the model it is sold as.
 | ThinQ model          | Appliance                            | Support                      |
 | -------------------- | ------------------------------------ | ---------------------------- |
 | RV13U6AM8W_D_US_WIFI | DLE7300WE, Electric Dryer            | 🫤 preliminary support       |
+| RV10A9AS_D_US_WIFI   | DLEX7300VE, Electric Steam Dryer     | 🫤 preliminary support       |
 | RV13B6BSD_D_US_WIFI  | DLEX3900B, Electric Dryer            | 👍 mostly working            |
 | RV13B6ES_D_US_WIFI   | (model name unknown), Electric Dryer | 👍 mostly working            |
 | RV13D4ASJW_D_US      | DLEX4000W, Electric Dryer            | 👍 full local control        |
