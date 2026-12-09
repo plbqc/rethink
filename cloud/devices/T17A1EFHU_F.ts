@@ -56,14 +56,19 @@ const OPTION_ADD_GARMENT = 0x04
 //   20 3E pp pp aa aa ss  energy in Wh, big-endian: pp since the previous report, aa for the running cycle,
 //                         ss a sequence number. Reports came during a cycle as (11, 11, seq 1), (10, 47, seq 3),
 //                         (15, 62, seq 4), and the LG app's hourly usage bar matched aa (61 Wh).
-// Initial time estimate (hours, minutes) at record bytes 5/6, published only for plain-framed firmware. On
-// sw 2.10.112 these bytes matched the LG cloud's initialTimeHour/initialTimeMinute (0:58, also 0:59 on an
-// earlier Deep Wash) and stayed fixed while the countdown ran. The envelope-framed unit reads a constant
-// 04 15 there for a whole 62-minute cycle, so it does not get the sensor. With Soak selected, sw 2.10.112
-// reported 4:43 here while 1:27 remained, which may be a maximum including the soak rather than the
-// estimate; that case has not been checked against the cloud.
-const INITIAL_HOUR_OFFSET = 5
-const INITIAL_MIN_OFFSET = 6
+// Initial time estimate at record bytes 5/6. The washer encodes hours:minutes as hours * 256 + minutes and
+// sends that number split by 60, so N = b5 * 60 + b6, hours = N >> 8, minutes = N & 0xff. The encoding was
+// spotted on the TLTU7CBP (rethink #383, checked against its panel up to 2:49). Here it explains every value
+// seen: 00 3A = 0:58 (the LG cloud's initialTime on sw 2.10.112), 04 2B = 1:27 with Soak selected and 04 17
+// = 1:07 for Tub Clean (both matching the remaining time shown at that moment), and the envelope-framed
+// unit's 04 15 = 1:05 for its 62-minute cycle.
+const INITIAL_A_OFFSET = 5
+const INITIAL_B_OFFSET = 6
+
+function initialMinutes(rec: Buffer) {
+    const n = rec[INITIAL_A_OFFSET] * 60 + rec[INITIAL_B_OFFSET]
+    return (n >> 8) * 60 + (n & 0xff)
+}
 
 const FRAME_TCL = 0xd8
 const FRAME_ENERGY = 0x3e
@@ -165,9 +170,58 @@ function settingOptions(values: Enum<string>) {
     return [USE_WASHER_SETTING, ...values.options.filter((label) => label !== 'Not selected')]
 }
 
-// Bytes 5/6 are not the WT7300CW's initial time: they stay at 04 15 throughout a 62-minute
-// countdown.
 // Control Lock is monitored from labelled panel captures.
+
+// What the washer's own panel selects when the dial is turned to a course. "Set course" fills these in so
+// a course chosen from Home Assistant starts like one chosen at the panel: without them, Start carried the
+// previous selection's settings, and from a blank Standby that meant soil, spin and temperature all 0 (Deep
+// Wash then ran as a 0:41 cycle instead of 0:57). Settings chosen explicitly are kept.
+// Source: the "default" of each course's functions in the LG modelJSON for T17A1EFHU_F (v0.7). Deep Wash,
+// Heavy Duty and Tub Clean match what this unit (sw 2.10.112) reported after dialling them. The modelJSON
+// leaves every other option off by default (Cold Wash, Water Plus, Deep Fill Max, Stain Care, Soak), so a
+// new course clears options left over from the previous selection, as turning the dial does. The rinse
+// count is not touched: the record keeps the base course's rinse field even without Extra Rinse.
+const DEFAULTED_SETTINGS = [
+    'soil',
+    'spin',
+    'temp',
+    'turbo_wash',
+    'cold_wash',
+    'stain_care',
+    'deep_fill',
+    'deep_fill_max',
+    'soak',
+] as const
+type DefaultedSetting = (typeof DEFAULTED_SETTINGS)[number]
+type CourseDefaults = Pick<Required<PendingSettings>, DefaultedSetting>
+
+function courseDefaults(soil: string, spin: string, temp: string, turboWash: boolean): CourseDefaults {
+    return {
+        soil: SOIL.unmap(soil)!,
+        spin: SPIN.unmap(spin)!,
+        temp: TEMP.unmap(temp)!,
+        turbo_wash: turboWash,
+        cold_wash: false,
+        stain_care: false,
+        deep_fill: false,
+        deep_fill_max: false,
+        soak: false,
+    }
+}
+
+const COURSE_DEFAULTS: Partial<Record<number, CourseDefaults>> = {
+    [COURSE.unmap('Normal')!]: courseDefaults('Normal', 'High', 'Warm', true),
+    [COURSE.unmap('Heavy Duty')!]: courseDefaults('Heavy', 'High', 'Warm', false),
+    [COURSE.unmap('Delicates')!]: courseDefaults('Light', 'Low', 'Tap Cold', false),
+    [COURSE.unmap('Waterproof')!]: courseDefaults('Light', 'Low', 'Warm', false),
+    [COURSE.unmap('Speed Wash')!]: courseDefaults('Light', 'High', 'Warm', true),
+    [COURSE.unmap('Bedding')!]: courseDefaults('Normal', 'Low', 'Warm', false),
+    [COURSE.unmap('Tub Clean')!]: courseDefaults('Light', 'High', 'Hot', false),
+    [COURSE.unmap('Rinse+Spin')!]: courseDefaults('Not selected', 'High', 'Tap Cold', false),
+    [COURSE.unmap('Spin Only')!]: courseDefaults('Not selected', 'High', 'Not selected', false),
+    [COURSE.unmap('Deep Wash')!]: courseDefaults('Normal', 'Medium', 'Warm', false),
+    [COURSE.unmap('Pre Wash+Normal')!]: courseDefaults('Normal', 'High', 'Warm', true),
+}
 
 export default class Device extends AABBDevice {
     constructor(HA: Connection, thinq: Thinq2Device, meta: Metadata) {
@@ -496,6 +550,15 @@ export default class Device extends AABBDevice {
                         name: 'Add Garment',
                         icon: 'mdi:tshirt-crew-outline',
                     },
+                    initial_time: {
+                        platform: 'sensor',
+                        unique_id: '$deviceid-initial_time',
+                        state_topic: '$this/initial_time',
+                        name: 'Initial time estimate',
+                        icon: 'mdi:timer-sand',
+                        device_class: 'duration',
+                        unit_of_measurement: 'min',
+                    },
                     tub_clean_count: {
                         platform: 'sensor',
                         unique_id: '$deviceid-tub_clean_count',
@@ -561,6 +624,8 @@ export default class Device extends AABBDevice {
                 if (code === undefined || value === 'Not selected') return
                 this.pending[setting] = code
             }
+            this.defaulted.delete(setting)
+            if (setting === 'course') this.applyCourseDefaults()
             this.publishSettings()
             return
         }
@@ -596,6 +661,8 @@ export default class Device extends AABBDevice {
                 // Match the panel selection and LG's captured Start: Cold, with Turbo Wash off.
                 this.pending.temp = TEMP.unmap('Cold')
                 this.pending.turbo_wash = false
+                this.defaulted.delete('temp')
+                this.defaulted.delete('turbo_wash')
             }
             if (prop === 'set_extra_rinse' && (value === 'OFF' || this.pending.rinse_count === 0)) {
                 delete this.pending.rinse_count
@@ -610,6 +677,7 @@ export default class Device extends AABBDevice {
                     | 'deep_fill_max'
                     | 'soak'
             ] = value === 'ON'
+            this.defaulted.delete(prop.slice(4))
             this.publishSettings()
             return
         }
@@ -680,6 +748,24 @@ export default class Device extends AABBDevice {
         this.resetSettings()
     }
 
+    // Settings filled in from COURSE_DEFAULTS rather than chosen; a later course choice may replace them.
+    private defaulted = new Set<string>()
+
+    private applyCourseDefaults() {
+        const course = this.pending.course
+        const defaults = course === undefined ? undefined : COURSE_DEFAULTS[course]
+        for (const setting of DEFAULTED_SETTINGS) {
+            if (this.pending[setting] !== undefined && !this.defaulted.has(setting)) continue
+            if (defaults) {
+                Object.assign(this.pending, { [setting]: defaults[setting] })
+                this.defaulted.add(setting)
+            } else if (this.defaulted.has(setting)) {
+                delete this.pending[setting]
+                this.defaulted.delete(setting)
+            }
+        }
+    }
+
     private downloadCourse(name: string) {
         const preset = smartCoursePreset(name)
         const smartCourse = SMART_COURSES.unmap(name)
@@ -729,35 +815,7 @@ export default class Device extends AABBDevice {
         // Firmware differs in framing: some units wrap the records in long `20 0A` envelopes, while sw 2.10.112
         // sends the same 29-byte records as plain `20 EB` / `20 EC` frames.
         if (this.processEnvelopedStatus(buf, 0x20, RECORD_LENGTH, this.processStatus)) return
-        this.processCommonStatus(buf, 0x20, RECORD_LENGTH, this.processPlainStatus)
-    }
-
-    private hasInitialTime = false
-
-    private processPlainStatus(rec: Buffer) {
-        if (!this.hasInitialTime) {
-            this.hasInitialTime = true
-            const config = this.config!
-            this.setConfig(
-                allowExtendedType({
-                    ...config,
-                    components: {
-                        ...config.components,
-                        initial_time: {
-                            platform: 'sensor',
-                            unique_id: '$deviceid-initial_time',
-                            state_topic: '$this/initial_time',
-                            name: 'Initial time estimate',
-                            icon: 'mdi:timer-sand',
-                            device_class: 'duration',
-                            unit_of_measurement: 'min',
-                        },
-                    },
-                }),
-            )
-        }
-        this.processStatus(rec)
-        this.publishProperty('initial_time', rec[INITIAL_HOUR_OFFSET] * 60 + rec[INITIAL_MIN_OFFSET])
+        this.processCommonStatus(buf, 0x20, RECORD_LENGTH, this.processStatus)
     }
 
     private lastRecord?: Buffer
@@ -765,6 +823,7 @@ export default class Device extends AABBDevice {
 
     private resetSettings() {
         this.pending = {}
+        this.defaulted.clear()
         this.publishSettings()
     }
 
@@ -826,6 +885,7 @@ export default class Device extends AABBDevice {
         this.publishProperty('extra_rinse', rec[OPTIONS_OFFSET] & OPTION_EXTRA_RINSE ? 'ON' : 'OFF')
         // Isolated by the panel's Soak button: options 01 -> 21, with record byte 26 also 0 -> 1.
         this.publishProperty('soak', rec[OPTIONS_OFFSET] & OPTION_SOAK ? 'ON' : 'OFF')
+        this.publishProperty('initial_time', initialMinutes(rec))
         this.publishProperty(
             'add_garment',
             rec[PHASE_OFFSET] !== 0 && rec[OPTIONS_OFFSET] & OPTION_ADD_GARMENT ? 'ON' : 'OFF',

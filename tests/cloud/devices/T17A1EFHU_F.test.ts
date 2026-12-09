@@ -446,13 +446,18 @@ describe(MODEL_ID, () => {
         }
     })
 
-    test('the fixed 04 15 field is not published as an initial time', () => {
-        // it read 04 15 through this whole 62-minute cycle
+    test('the envelope-framed unit decodes as 1:18 while detecting, then a fixed 1:05', () => {
+        // 04 22: N = 274 = 1 * 256 + 18 while Detecting (1:12 left); after load sensing the estimate settles at
+        // 04 15: N = 261 = 1 * 256 + 5 (1:02 left) and stays there for the rest of the 62-minute cycle
         const { ha, thinq } = makeDevice()
-        for (const f of [DEEP_WASH_STARTED, WASHING, RINSING, SPINNING, END]) thinq.emit('data', f)
-        const dev = ha.devices[DEVICE_ID]
-        assert.equal(dev.properties.initial_time, undefined)
-        assert.equal(dev.config?.components.initial_time, undefined)
+        const dev = () => ha.devices[DEVICE_ID]
+        thinq.emit('data', DEEP_WASH_STARTED)
+        assert.equal(dev().properties.initial_time, 78)
+        for (const f of [WASHING, RINSING, SPINNING, END]) {
+            thinq.emit('data', f)
+            assert.equal(dev().properties.initial_time, 65)
+        }
+        assert.ok(dev().config?.components.initial_time)
     })
 
     test('start reproduces the command that physically started Heavy Duty', () => {
@@ -1237,6 +1242,127 @@ describe(MODEL_ID, () => {
         assert.deepEqual(thinq.outbox, [])
     })
 
+    describe('Set course fills in the panel defaults (sw 2.10.112)', () => {
+        // Blank Standby right after power-on: no course, soil, spin or temperature.
+        const BLANK_STANDBY = buf(
+            'AA4020EC001B000001003319000302040000000000000000020800000064000037001B0100390039000000000000000000008000000000000000640000002BBB',
+        )
+
+        test('Deep Wash from a blank Standby starts with Normal / Medium / Warm', () => {
+            // Without defaults this sent soil, spin and temperature 0 and the washer ran a 0:41 cycle.
+            const { thinq, dev } = makeDevice()
+            thinq.emit('data', BLANK_STANDBY)
+            dev.setProperty('set_course', 'Deep Wash')
+            thinq.outbox = []
+            dev.setProperty('start', 'PRESS')
+            assert.equal(thinq.outbox.length, 1)
+            const cmd = thinq.outbox[0]
+            // AA len F0 26 course soil spin temp ...
+            assert.deepEqual([...cmd.subarray(4, 8)], [0x19, 0x03, 0x02, 0x04])
+        })
+
+        test('the defaults show in the setting selectors and can be overridden', () => {
+            const { ha, thinq, dev } = makeDevice()
+            thinq.emit('data', BLANK_STANDBY)
+            dev.setProperty('set_course', 'Heavy Duty')
+            const p = ha.devices[DEVICE_ID].properties
+            assert.deepEqual([p.set_soil, p.set_spin, p.set_temp], ['Heavy', 'High', 'Warm'])
+            dev.setProperty('set_temp', 'Cold')
+            dev.setProperty('set_course', 'Deep Wash') // replaces defaults, keeps the explicit Cold
+            assert.deepEqual([p.set_soil, p.set_spin, p.set_temp], ['Normal', 'Medium', 'Cold'])
+        })
+
+        test('every course has the defaults from the modelJSON', () => {
+            const expected: Record<string, [string, string, string, string]> = {
+                Normal: ['Normal', 'High', 'Warm', 'ON'],
+                'Heavy Duty': ['Heavy', 'High', 'Warm', 'OFF'],
+                Delicates: ['Light', 'Low', 'Tap Cold', 'OFF'],
+                Waterproof: ['Light', 'Low', 'Warm', 'OFF'],
+                'Speed Wash': ['Light', 'High', 'Warm', 'ON'],
+                Bedding: ['Normal', 'Low', 'Warm', 'OFF'],
+                'Tub Clean': ['Light', 'High', 'Hot', 'OFF'],
+                'Rinse+Spin': ['Use washer setting', 'High', 'Tap Cold', 'OFF'],
+                'Spin Only': ['Use washer setting', 'High', 'Use washer setting', 'OFF'],
+                'Deep Wash': ['Normal', 'Medium', 'Warm', 'OFF'],
+                'Pre Wash+Normal': ['Normal', 'High', 'Warm', 'ON'],
+            }
+            for (const [course, settings] of Object.entries(expected)) {
+                const { ha, thinq, dev } = makeDevice()
+                thinq.emit('data', BLANK_STANDBY)
+                dev.setProperty('set_course', course)
+                const p = ha.devices[DEVICE_ID].properties
+                assert.deepEqual([p.set_soil, p.set_spin, p.set_temp, p.set_turbo_wash], settings, course)
+            }
+        })
+
+        test('Normal starts with Turbo Wash on', () => {
+            const { thinq, dev } = makeDevice()
+            thinq.emit('data', BLANK_STANDBY)
+            dev.setProperty('set_course', 'Normal')
+            thinq.outbox = []
+            dev.setProperty('start', 'PRESS')
+            const cmd = thinq.outbox[0]
+            // AA len F0 26 course soil spin temp rinse 0 0 0 soak delayH delayM smart flags options verb
+            assert.deepEqual([...cmd.subarray(4, 8)], [0x01, 0x03, 0x03, 0x04])
+            assert.equal(cmd[16] & 0x40, 0x40) // Turbo Wash
+        })
+
+        test('a new course clears the options the washer still had selected', () => {
+            // Panel selection: Normal with Turbo Wash and Soak (flags 40, options 20).
+            const SOAK_SELECTED = buf(
+                'AA4020EC001B010039003901000102040000000040000000000064000064000000001B01011B042B0100010204000000004020000000006400006401000079BB',
+            )
+            const { thinq, dev } = makeDevice()
+            thinq.emit('data', SOAK_SELECTED)
+            dev.setProperty('set_course', 'Bedding')
+            thinq.outbox = []
+            dev.setProperty('start', 'PRESS')
+            const cmd = thinq.outbox[0]
+            assert.deepEqual([...cmd.subarray(4, 8)], [0x08, 0x03, 0x01, 0x04])
+            assert.equal(cmd[12], 0) // Soak data byte
+            assert.equal(cmd[16] & 0x40, 0) // Turbo Wash off
+            assert.equal(cmd[17] & 0x20, 0) // Soak off
+        })
+
+        test('options chosen after the course are kept', () => {
+            const { ha, thinq, dev } = makeDevice()
+            thinq.emit('data', BLANK_STANDBY)
+            dev.setProperty('set_course', 'Normal')
+            dev.setProperty('set_turbo_wash', 'OFF')
+            dev.setProperty('set_soak', 'ON')
+            dev.setProperty('set_course', 'Speed Wash') // its own defaults would turn Turbo Wash on
+            const p = ha.devices[DEVICE_ID].properties
+            assert.deepEqual([p.set_turbo_wash, p.set_soak], ['OFF', 'ON'])
+            dev.setProperty('set_cold_wash', 'ON')
+            dev.setProperty('set_course', 'Heavy Duty') // Cold Wash picked Cold; Heavy Duty keeps it
+            assert.deepEqual([p.set_temp, p.set_cold_wash], ['Cold', 'ON'])
+        })
+    })
+
+    test('Heavy Duty dialled: 04 35 = 1:37, the estimate the panel displays', () => {
+        // The panel showed 1:37; the time-left field (01 25 = 1:37, plain hours and minutes) agrees.
+        const DIALLED = buf(
+            'AA4020EC001B010039003900000000000000000000800000000000000064000000001B01012504350200050304000000000000000000000000006400000000BB',
+        )
+        const p = feed([DIALLED])
+        assert.deepEqual([p.course, p.initial_time, p.remaining_time], ['Heavy Duty', 97, 97])
+    })
+
+    test('a long Heavy Duty cycle: the initial time follows the revised estimate', () => {
+        // sw 2.10.112, no cloud alongside: after load sensing 04 2D = 1:29 with 1:29 left, and when the washer
+        // added time mid-wash 04 30 = 1:32 with 1:32 left.
+        const DETECTED = buf(
+            'AA4020EC001B030125043502000503040000000004000000000100000064000001001B05011D042D020005030400000000040400000003000000640000018DBB',
+        )
+        const REVISED = buf(
+            'AA4020EC001B050118042D02000503040000000004040000000300000064000001001B05012004300200050304000000000404000000030000006400000184BB',
+        )
+        const d = feed([DETECTED])
+        assert.deepEqual([d.status, d.course, d.remaining_time, d.initial_time], ['Washing', 'Heavy Duty', 89, 89])
+        const r = feed([REVISED])
+        assert.deepEqual([r.remaining_time, r.initial_time], [92, 92])
+    })
+
     // sw 2.10.112 sends the same records as plain 20 EB / 20 EC frames instead of 20 0A envelopes.
     // These are real frames from that unit in bridge mode, with the LG cloud's decoded state alongside.
     describe('plain-framed status (sw 2.10.112)', () => {
@@ -1273,6 +1399,23 @@ describe(MODEL_ID, () => {
             const o = feed([PLAIN_OFF])
             assert.equal(o.power, 'OFF')
             assert.equal(o.temp, 'Warm')
+        })
+
+        test('initial time uses the hours * 256 + minutes encoding', () => {
+            // Soak selected: 04 2B -> 1:27, the remaining time shown at that moment
+            const SOAK = buf(
+                'AA4020EC001B010039003901000102040000000040000000000064000064000000001B01011B042B0100010204000000004020000000006400006401000079BB',
+            )
+            const soak = feed([SOAK])
+            assert.equal(soak.initial_time, 87)
+            assert.equal(soak.remaining_time, 87)
+            // Tub Clean dialled: 04 17 -> 1:07, the remaining time shown at that moment
+            const TUB_CLEAN = buf(
+                'AA4020EC001B010039003900000000000000000000800000000000000064000000001B01010704170C00010305000000000000000000000000006400000075BB',
+            )
+            const tub = feed([TUB_CLEAN])
+            assert.equal(tub.initial_time, 67)
+            assert.equal(tub.remaining_time, 67)
         })
 
         test('initial time matches the cloud and stays fixed during the countdown', () => {
